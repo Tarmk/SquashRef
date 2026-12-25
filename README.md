@@ -36,6 +36,8 @@ A match-support app for squash referees: score a match rally by rally, keep the 
 
 - **Live scoring.** One tap per rally. The app tracks the score, who serves, and which side they serve from: the server switches sides while they keep winning, and after a hand-out the new server picks a side.
 - **Let / stroke / no let.** Decisions are logged in the transcript. A let replays the rally. A stroke gives it to the player who was blocked, and a no let gives it to the opponent of the player who asked. Both count like any other rally, so they can cause a hand-out or end a game.
+- **Undo.** Take back a wrong tap, one step at a time, including the rally that ended a game or the match.
+- **Survives a reload.** Every tap is kept on the device, so a reload or a closed tab carries on from the same rally, and the home page offers to continue an unfinished match. Signed-in referees can also resume it from the dashboard on another device.
 - **Warm-up and breaks.** A 5-minute warm-up timer (with the side switch at 2:30) and the 60-second break between games.
 - **Transcripts.** Every rally of every game, with server, side and decisions, printable per game or for the whole match.
 - **Accounts.** Sign in with email and password and matches save to your dashboard; without an account everything works in guest mode.
@@ -48,6 +50,8 @@ Scoring follows point-a-rally to 11, win by two, best of 3 or 5 games. At 10-10 
 Next.js (App Router), React 19, TypeScript, Tailwind CSS, Firebase Auth and Firestore, deployed on Vercel.
 
 - [`src/lib/scoring.ts`](src/lib/scoring.ts): the rules as pure functions (`playRally`, `isGameWon`, ...). The scoring screen calls these instead of re-implementing the rules inline.
+- [`src/lib/matchLog.ts`](src/lib/matchLog.ts): a match is stored as the list of things the referee did, and the score, server and transcript are worked out by replaying it. Undo drops the last item, and a reload replays the list.
+- [`src/lib/savedMatch.ts`](src/lib/savedMatch.ts): keeps that list in the browser and checks it when reading it back.
 - [`src/lib/schedule.ts`](src/lib/schedule.ts): round-robin schedules with the circle method (nobody plays twice in one round, byes for odd numbers) and the first Monrad round.
 - [`hooks/useMatchPersistence.ts`](hooks/useMatchPersistence.ts): saves a signed-in referee's match to Firestore every 30 seconds and after every game, and marks it complete once.
 - [`src/lib/tournamentService.ts`](src/lib/tournamentService.ts): tournaments and player registration. Each player is one document in `tournaments/{id}/players/{userId}`, written in the same batch as the tournament's `playerCount`.

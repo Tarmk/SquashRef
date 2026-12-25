@@ -11,6 +11,7 @@ import { errorCode, errorMessage } from '@/lib/errors';
 import { deleteTournamentDraft } from '@/lib/tournamentService';
 import Header from '@/components/Header';
 import { formatDuration } from '@/lib/scoring';
+import { prepareResume } from '@/lib/savedMatch';
 
 interface SavedMatch {
   id: string;
@@ -23,6 +24,9 @@ interface SavedMatch {
   updatedAt: Date;
   totalDuration: number;
   gameHistory: MatchData['gameHistory'];
+  userId: string;
+  log?: unknown;
+  logSavedAt?: number;
 }
 
 interface Tournament {
@@ -87,6 +91,9 @@ async function fetchSavedMatches(dbInstance: Firestore, userId: string): Promise
       updatedAt: data.updatedAt?.toDate() || new Date(),
       totalDuration: data.totalDuration || 0,
       gameHistory: data.gameHistory || [],
+      userId: data.userId,
+      log: data.log,
+      logSavedAt: data.logSavedAt,
     };
   });
   // Most recent first
@@ -112,7 +119,7 @@ async function fetchTournaments(dbInstance: Firestore, userId: string) {
 }
 
 export default function DashboardPage() {
-  const { currentUser } = useAuth();
+  const { currentUser, loading: authLoading } = useAuth();
   const [savedMatches, setSavedMatches] = useState<SavedMatch[]>([]);
   const [hostedTournaments, setHostedTournaments] = useState<Tournament[]>([]);
   const [activeTournaments, setActiveTournaments] = useState<Tournament[]>([]);
@@ -155,12 +162,14 @@ export default function DashboardPage() {
   }, [currentUser]);
 
   useEffect(() => {
+    // After a reload it takes a moment to know whether someone is signed in.
+    if (authLoading) return;
     if (!currentUser) {
       router.push('/auth/login');
       return;
     }
     fetchData();
-  }, [currentUser, router, fetchData]);
+  }, [authLoading, currentUser, router, fetchData]);
 
   const formatDate = (date: Date): string => {
     return date.toLocaleDateString('en-US', { 
@@ -364,9 +373,13 @@ export default function DashboardPage() {
                               >
                                 View Details
                               </Link>
-                              {!match.isComplete && (
+                              {!match.isComplete && !!match.log && (
                                 <button
-                                  onClick={() => {/* Resume match */}}
+                                  onClick={() => {
+                                    const url = prepareResume(match);
+                                    if (url) router.push(url);
+                                    else setError('This match could not be continued on this device.');
+                                  }}
                                   className="px-4 py-2 bg-green-500 hover:bg-green-600 text-white rounded-lg text-sm font-medium transition-colors"
                                 >
                                   Resume
