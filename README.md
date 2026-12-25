@@ -35,7 +35,7 @@ A match-support app for squash referees: score a match rally by rally, keep the 
 ## What it does
 
 - **Live scoring.** One tap per rally. The app tracks the score, who serves, and which side they serve from: the server switches sides while they keep winning, and after a hand-out the new server picks a side.
-- **Let / stroke / no let.** Decisions are logged in the transcript. A stroke counts as a rally won, so it can cause a hand-out or end a game like any other rally.
+- **Let / stroke / no let.** Decisions are logged in the transcript. A let replays the rally. A stroke gives it to the player who was blocked, and a no let gives it to the opponent of the player who asked. Both count like any other rally, so they can cause a hand-out or end a game.
 - **Warm-up and breaks.** A 5-minute warm-up timer (with the side switch at 2:30) and the 60-second break between games.
 - **Transcripts.** Every rally of every game, with server, side and decisions, printable per game or for the whole match.
 - **Accounts.** Sign in with email and password and matches save to your dashboard; without an account everything works in guest mode.

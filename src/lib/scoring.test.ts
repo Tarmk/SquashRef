@@ -7,6 +7,7 @@ import {
   isGameWon,
   isMatchWon,
   isTieBreak,
+  opponentOf,
   playRally,
   tieBreakRule,
   type RallyState,
@@ -103,6 +104,14 @@ describe('playRally', () => {
       state = { ...state, score1: out.score1, score2: out.score2, server: out.server, servingSide: out.servingSide ?? 'right' };
     }
     expect(sides).toEqual(['left', 'right', null, 'left']);
+  });
+});
+
+describe('a refused let (no let)', () => {
+  it('gives the rally to the player who did not ask', () => {
+    expect(opponentOf('Ana', 'Ana', 'Ben')).toBe('Ben');
+    expect(opponentOf('Ben', 'Ana', 'Ben')).toBe('Ana');
+    expect(() => opponentOf('Cat', 'Ana', 'Ben')).toThrow();
   });
 });
 

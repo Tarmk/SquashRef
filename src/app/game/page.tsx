@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, Suspense } from 'react';
-import { DEFAULT_TIE_BREAK, escapeHtml, formatDuration, gamesToWin, playRally, tieBreakRule, type TieBreak } from '@/lib/scoring';
+import { DEFAULT_TIE_BREAK, escapeHtml, formatDuration, gamesToWin, opponentOf, playRally, tieBreakRule, type TieBreak } from '@/lib/scoring';
 import { getTieBreak } from '@/lib/preferences';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { useMatchPersistence } from '../../../hooks/useMatchPersistence';
@@ -20,7 +20,7 @@ function GamePageContent() {
   const [lastServingSide, setLastServingSide] = useState<'left' | 'right'>('left');
   const [player1Score, setPlayer1Score] = useState(0);
   const [player2Score, setPlayer2Score] = useState(0);
-  const gameNumber = parseInt(searchParams.get('gameNumber') || '1', 10);
+  const [gameNumber, setGameNumber] = useState(parseInt(searchParams.get('gameNumber') || '1', 10));
   const [player1Games, setPlayer1Games] = useState(parseInt(searchParams.get('player1Games') || '0'));
   const [player2Games, setPlayer2Games] = useState(parseInt(searchParams.get('player2Games') || '0'));
   
@@ -169,7 +169,7 @@ function GamePageContent() {
   };
 
   /**
-   * One rally won by `winner` (a normal point, or a stroke decision). Updates the
+   * One rally won by `winner` (a normal point, or a stroke or no-let decision). Updates the
    * score, records the point, and either ends the game, hands the serve over
    * (the new server then picks a side) or switches the server's side.
    */
@@ -284,6 +284,7 @@ function GamePageContent() {
   const startNextGame = () => {
     if (gameWinner) {
       setGameProcessed(false); // Reset for next game
+      setGameNumber(prev => prev + 1);
       
       // Hide break timer and reset break state
       setShowBreakTimer(false);
@@ -320,18 +321,20 @@ function GamePageContent() {
 
   const handleFaultDecision = (faultType: 'let' | 'stroke' | 'no-let') => {
     setSelectedFaultType(faultType);
-    if (faultType === 'let' || faultType === 'no-let') {
-      // Let and No Let: No need to select player, process immediately
+    if (faultType === 'let') {
+      // Let: No need to select player, process immediately
       processFaultDecision(faultType, null);
     } else {
-      // Stroke: Need to select which player gets the point
+      // Stroke: who gets the point. No Let: who asked for the let.
       setFaultStep('player');
     }
   };
 
   const handleFaultPlayerSelection = (player: string) => {
     if (selectedFaultType) {
-      processFaultDecision(selectedFaultType, player);
+      // A refused let costs the player who asked for it the rally.
+      const rallyWinner = selectedFaultType === 'no-let' ? opponentOf(player, player1, player2) : player;
+      processFaultDecision(selectedFaultType, rallyWinner);
     }
   };
 
@@ -370,15 +373,15 @@ function GamePageContent() {
         type: 'handout'
       });
       
-    } else if (faultType === 'no-let') {
-      // NO LET: Log the decision, no score change, play continues
-      setCurrentGamePoints(prev => [...prev, { ...faultRecord, faultReason: 'NO LET - no interference' }]);
-      
-      // Show toast notification
-      setToast({
-        message: 'No Let - No significant interference',
-        type: 'handout'
+    } else if (faultType === 'no-let' && faultAgainst) {
+      // NO LET: the player who asked loses the rally, so their opponent scores.
+      awardRally(faultAgainst, {
+        isFault: true,
+        faultType: 'no-let',
+        faultAgainst,
+        faultReason: `NO LET - point to ${faultAgainst}`,
       });
+      setToast({ message: `No let. Point to ${faultAgainst}`, type: 'score' });
     }
 
     // Clear toast after 3 seconds
@@ -1065,7 +1068,7 @@ function GamePageContent() {
                     className="w-full p-4 bg-red-500 hover:bg-red-600 text-white rounded-xl font-semibold text-lg transition-all duration-300 transform hover:scale-105 shadow-lg"
                   >
                     ❌ NO LET
-                    <div className="text-sm font-normal mt-1">No significant interference</div>
+                    <div className="text-sm font-normal mt-1">The player who asked loses the rally</div>
                   </button>
                 </div>
                 
@@ -1085,51 +1088,39 @@ function GamePageContent() {
                   <p className="text-gray-600">
                     {selectedFaultType === 'stroke' 
                       ? 'Who was interfered with and gets the point?' 
-                      : 'Decision logged - no point awarded'
+                      : 'Who asked for the let? The other player gets the point.'
                     }
                   </p>
                 </div>
                 
-                {selectedFaultType === 'stroke' ? (
-                  <div className="space-y-4">
-                    <button
-                      onClick={() => handleFaultPlayerSelection(player1)}
-                      className="w-full p-4 bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold text-lg transition-all duration-300 transform hover:scale-105 shadow-lg"
-                    >
-                      {player1}
-                      <div className="text-sm font-normal mt-1">Award point to {player1}</div>
-                    </button>
-                    
-                    <button
-                      onClick={() => handleFaultPlayerSelection(player2)}
-                      className="w-full p-4 bg-green-500 hover:bg-green-600 text-white rounded-xl font-semibold text-lg transition-all duration-300 transform hover:scale-105 shadow-lg"
-                    >
-                      {player2}
-                      <div className="text-sm font-normal mt-1">Award point to {player2}</div>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="text-center">
-                    <div className="bg-gray-100 rounded-lg p-4 mb-4">
-                      <p className="text-gray-700">No Let decision has been logged. Play continues as normal.</p>
-                    </div>
-                    <button
-                      onClick={() => setShowFaultModal(false)}
-                      className="w-full p-3 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition-colors"
-                    >
-                      Continue
-                    </button>
-                  </div>
-                )}
-                
-                {selectedFaultType === 'stroke' && (
+                <div className="space-y-4">
                   <button
-                    onClick={() => setFaultStep('decision')}
-                    className="w-full mt-4 p-3 bg-gray-500 hover:bg-gray-600 text-white rounded-lg font-medium transition-colors"
+                    onClick={() => handleFaultPlayerSelection(player1)}
+                    className="w-full p-4 bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold text-lg transition-all duration-300 transform hover:scale-105 shadow-lg"
                   >
-                    ← Back
+                    {player1}
+                    <div className="text-sm font-normal mt-1">
+                      {selectedFaultType === 'stroke' ? `Award point to ${player1}` : `Asked for the let, point to ${player2}`}
+                    </div>
                   </button>
-                )}
+                  
+                  <button
+                    onClick={() => handleFaultPlayerSelection(player2)}
+                    className="w-full p-4 bg-green-500 hover:bg-green-600 text-white rounded-xl font-semibold text-lg transition-all duration-300 transform hover:scale-105 shadow-lg"
+                  >
+                    {player2}
+                    <div className="text-sm font-normal mt-1">
+                      {selectedFaultType === 'stroke' ? `Award point to ${player2}` : `Asked for the let, point to ${player1}`}
+                    </div>
+                  </button>
+                </div>
+                
+                <button
+                  onClick={() => setFaultStep('decision')}
+                  className="w-full mt-4 p-3 bg-gray-500 hover:bg-gray-600 text-white rounded-lg font-medium transition-colors"
+                >
+                  ← Back
+                </button>
               </>
             )}
           </div>
