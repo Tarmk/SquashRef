@@ -54,6 +54,14 @@ export function otherSide(side: Side): Side {
   return side === 'left' ? 'right' : 'left';
 }
 
+/** The other player, e.g. who wins the rally when `player` asks for a let and is refused. */
+export function opponentOf(player: string, player1: string, player2: string): string {
+  if (player !== player1 && player !== player2) {
+    throw new Error(`${player} is not playing in this match`);
+  }
+  return player === player1 ? player2 : player1;
+}
+
 export interface RallyState {
   player1: string;
   player2: string;

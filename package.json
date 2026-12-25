@@ -15,7 +15,7 @@
   "dependencies": {
     "@hello-pangea/dnd": "^18.0.1",
     "firebase": "^11.10.0",
-    "next": "^15.5.27",
+    "next": "^15.5.31",
     "qrcode.react": "^4.2.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
@@ -28,7 +28,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "^15.5.27",
+    "eslint-config-next": "^15.5.31",
     "firebase-tools": "^14.27.0",
     "tailwindcss": "^4",
     "typescript": "^5",
