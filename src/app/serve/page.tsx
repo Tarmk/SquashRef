@@ -2,6 +2,7 @@
 
 import { useState, Suspense } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
+import { newMatchId } from '@/lib/savedMatch';
 
 function ServePageContent() {
   const searchParams = useSearchParams();
@@ -26,6 +27,8 @@ function ServePageContent() {
   const handleStartGame = () => {
     if (servingPlayer && player1Side) {
       const params = new URLSearchParams({
+        // Tells a reload of this match apart from a new match between the same players.
+        match: newMatchId(),
         format: matchFormat,
         player1: player1,
         player2: player2,

@@ -9,6 +9,7 @@ import { doc, getDoc, type DocumentData } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import GameDetailModal from '@/components/GameDetailModal';
 import Header from '@/components/Header';
+import { prepareResume } from '@/lib/savedMatch';
 
 interface MatchData {
   id: string;
@@ -37,6 +38,8 @@ interface MatchData {
     startTime: Date;
     endTime: Date;
   }>;
+  log?: unknown;
+  logSavedAt?: number;
   isComplete: boolean;
   matchWinner?: string;
   totalDuration: number;
@@ -45,7 +48,7 @@ interface MatchData {
 }
 
 export default function MatchDetailsPage() {
-  const { currentUser } = useAuth();
+  const { currentUser, loading: authLoading } = useAuth();
   const [match, setMatch] = useState<MatchData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -101,12 +104,14 @@ export default function MatchDetailsPage() {
   }, [currentUser, matchId]);
 
   useEffect(() => {
+    // After a reload it takes a moment to know whether someone is signed in.
+    if (authLoading) return;
     if (!currentUser) {
       router.push('/auth/login');
       return;
     }
     fetchMatch();
-  }, [currentUser, router, fetchMatch]);
+  }, [authLoading, currentUser, router, fetchMatch]);
 
   const formatTime = (date: Date): string => {
     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -612,9 +617,13 @@ export default function MatchDetailsPage() {
           >
             Back to Dashboard
           </Link>
-          {!match.isComplete && (
+          {!match.isComplete && !!match.log && (
             <button
-              onClick={() => {/* TODO: Implement resume functionality */}}
+              onClick={() => {
+                const url = prepareResume(match);
+                if (url) router.push(url);
+                else setError('This match could not be continued on this device.');
+              }}
               className="px-6 py-3 bg-green-500 hover:bg-green-600 text-white rounded-lg font-medium transition-colors"
             >
               Resume Match

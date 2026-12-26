@@ -10,9 +10,11 @@ import {
   where,
   getDocs,
   deleteDoc,
+  deleteField,
   type DocumentData,
 } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from './firebase';
+import type { MatchLog } from './matchLog';
 
 export interface MatchData {
   userId: string;
@@ -53,11 +55,20 @@ export interface MatchData {
       server: string;
     }>;
   };
+  /** Everything the referee did, so an unfinished match can be continued. Older matches have none. */
+  log?: MatchLog;
+  /** When the log last changed on the referee's device (milliseconds since 1970). */
+  logSavedAt?: number;
   isComplete: boolean;
   matchWinner?: string;
   totalDuration: number;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+}
+
+/** Stand-in id returned when a match could not be created in Firestore. */
+export function isLocalMatchId(matchId: string): boolean {
+  return matchId.startsWith('local-match-');
 }
 
 export async function saveNewMatch(matchData: Omit<MatchData, 'createdAt' | 'updatedAt'>): Promise<string> {
@@ -86,7 +97,11 @@ export async function saveNewMatch(matchData: Omit<MatchData, 'createdAt' | 'upd
   }
 }
 
-export async function updateMatch(matchId: string, updateData: Partial<MatchData>): Promise<void> {
+/** Save an unfinished match. Also reopens a finished one, for when the last rally is undone. */
+export async function saveProgress(
+  matchId: string,
+  progress: Pick<MatchData, 'gameHistory' | 'currentGameState' | 'totalDuration' | 'log' | 'logSavedAt'>,
+): Promise<void> {
   if (!isFirebaseConfigured()) {
     console.warn('Firebase is not configured, cannot update match');
     return;
@@ -99,14 +114,16 @@ export async function updateMatch(matchId: string, updateData: Partial<MatchData
   }
 
   // Don't update local matches
-  if (matchId.startsWith('local-match-')) {
+  if (isLocalMatchId(matchId)) {
     return;
   }
 
   try {
     const matchRef = doc(dbInstance, 'matches', matchId);
     await updateDoc(matchRef, {
-      ...updateData,
+      ...progress,
+      isComplete: false,
+      matchWinner: deleteField(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -169,7 +186,7 @@ export async function completeMatch(
   }
 
   // Don't update local matches
-  if (matchId.startsWith('local-match-')) {
+  if (isLocalMatchId(matchId)) {
     return;
   }
 

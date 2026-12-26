@@ -1,15 +1,20 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/contexts/AuthContext';
 import SquashLogo from '@/components/SquashLogo';
+import { matchToContinue, matchUrl } from '@/lib/savedMatch';
 
 export default function ModeSelection() {
   const [selectedMode, setSelectedMode] = useState<string | null>(null);
   const { currentUser, loading, isFirebaseConfigured } = useAuth();
   const router = useRouter();
+
+  // An unfinished match on this device (read after mount: storage is browser-only).
+  const [unfinished, setUnfinished] = useState<ReturnType<typeof matchToContinue>>(null);
+  useEffect(() => setUnfinished(matchToContinue()), []);
 
   const handleModeSelection = (mode: string) => {
     setSelectedMode(mode);
@@ -49,6 +54,30 @@ export default function ModeSelection() {
             {currentUser ? `Welcome back, ${currentUser.displayName || currentUser.email}` : 'Choose your mode to get started'}
           </p>
         </div>
+
+        {/* Unfinished match */}
+        {unfinished && (
+          <div className="bg-white border-2 border-green-300 rounded-2xl shadow-lg p-6 mb-8 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="text-center sm:text-left min-w-0">
+              <p className="text-sm text-gray-500">Unfinished match</p>
+              <p className="text-lg font-semibold text-gray-900 break-words">
+                {unfinished.match.log.setup.player1} vs {unfinished.match.log.setup.player2}
+              </p>
+              <p className="text-sm text-gray-600">
+                Games {unfinished.state.games1}-{unfinished.state.games2},{' '}
+                {unfinished.state.phase === 'break'
+                  ? `break before game ${unfinished.state.gameNumber + 1}`
+                  : `game ${unfinished.state.gameNumber} at ${unfinished.state.score1}-${unfinished.state.score2}`}
+              </p>
+            </div>
+            <Link
+              href={matchUrl(unfinished.match.id, unfinished.match.log)}
+              className="shrink-0 px-6 py-3 bg-green-500 hover:bg-green-600 text-white rounded-lg font-medium transition-colors"
+            >
+              Continue match
+            </Link>
+          </div>
+        )}
 
         {/* Authentication Status */}
         {isFirebaseConfigured ? (

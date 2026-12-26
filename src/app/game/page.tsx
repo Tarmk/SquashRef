@@ -1,316 +1,176 @@
 'use client';
 
-import { useState, useEffect, Suspense } from 'react';
-import { DEFAULT_TIE_BREAK, escapeHtml, formatDuration, gamesToWin, opponentOf, playRally, tieBreakRule, type TieBreak } from '@/lib/scoring';
+import { useState, useEffect, useMemo, useRef, useCallback, Suspense } from 'react';
+import { escapeHtml, formatDuration, tieBreakRule } from '@/lib/scoring';
 import { getTieBreak } from '@/lib/preferences';
+import { NEW_BREAK, breakRemainingMs, startBreak, stopBreak } from '@/lib/breakTimer';
+import {
+  addEvent,
+  applyEvent,
+  describeLastEvent,
+  noLetWinner,
+  replay,
+  secondsBetween,
+  undo,
+  type GameRecord,
+  type MatchEvent,
+  type MatchState,
+} from '@/lib/matchLog';
+import { loadMatch, matchUrl, newMatchId, saveMatch, type SavedMatch } from '@/lib/savedMatch';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { useMatchPersistence } from '../../../hooks/useMatchPersistence';
 
+/** Reads the match from this device (or starts it) before showing the scoring screen. */
 function GamePageContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
-  
-  const matchFormat = searchParams.get('format') || 'best-of-3';
-  const player1 = searchParams.get('player1') || 'Player 1';
-  const player2 = searchParams.get('player2') || 'Player 2';
-  const initialServer = searchParams.get('server') || player1;
-  
-  // Game state - read from URL parameters
-  const [currentServer, setCurrentServer] = useState(searchParams.get('server') || initialServer);
-  const [lastServingSide, setLastServingSide] = useState<'left' | 'right'>('left');
-  const [player1Score, setPlayer1Score] = useState(0);
-  const [player2Score, setPlayer2Score] = useState(0);
-  const [gameNumber, setGameNumber] = useState(parseInt(searchParams.get('gameNumber') || '1', 10));
-  const [player1Games, setPlayer1Games] = useState(parseInt(searchParams.get('player1Games') || '0'));
-  const [player2Games, setPlayer2Games] = useState(parseInt(searchParams.get('player2Games') || '0'));
-  
-  // Timing tracking
-  
-  const [matchStartTime] = useState<Date>(new Date());
-  const [gameStartTime, setGameStartTime] = useState<Date>(new Date());
-  const [currentGameDuration, setCurrentGameDuration] = useState<number>(0);
-  
+  const id = searchParams.get('match');
+  const [saved, setSaved] = useState<SavedMatch | null>(null);
+
+  // Read after mount: storage is browser-only.
+  useEffect(() => {
+    const player1 = searchParams.get('player1') || 'Player 1';
+    const player2 = searchParams.get('player2') || 'Player 2';
+    const now = Date.now();
+    const fresh: SavedMatch = {
+      id: id ?? newMatchId(),
+      log: {
+        setup: {
+          player1,
+          player2,
+          format: searchParams.get('format') === 'best-of-5' ? 'best-of-5' : 'best-of-3',
+          // 10-10 rule chosen on the match format screen.
+          tieBreak: getTieBreak(),
+          firstServer: searchParams.get('server') === player2 ? player2 : player1,
+          startedAt: now,
+        },
+        events: [],
+      },
+      breakTimer: NEW_BREAK,
+      cloud: null,
+      savedAt: now,
+    };
+    if (!id) {
+      // An address without a match id: give it one, so a reload finds this match again.
+      router.replace(matchUrl(fresh.id, fresh.log));
+      return;
+    }
+    setSaved((current) => (current?.id === id ? current : (loadMatch(id) ?? fresh)));
+  }, [id, router, searchParams]);
+
+  if (!saved || saved.id !== id) return <div>Loading...</div>;
+  return <ScoringScreen key={saved.id} saved={saved} setSaved={setSaved} />;
+}
+
+function ScoringScreen({
+  saved,
+  setSaved,
+}: {
+  saved: SavedMatch;
+  setSaved: React.Dispatch<React.SetStateAction<SavedMatch | null>>;
+}) {
+  const router = useRouter();
+  const { log, breakTimer } = saved;
+  const { player1, player2, format: matchFormat, tieBreak, startedAt } = log.setup;
+  const state: MatchState = useMemo(() => replay(log), [log]);
+  const {
+    phase,
+    gameNumber,
+    score1: player1Score,
+    score2: player2Score,
+    games1: player1Games,
+    games2: player2Games,
+    server: currentServer,
+    servingSide: lastServingSide,
+    games: gameHistory,
+    gameWinner,
+    matchWinner,
+  } = state;
+  const matchCompleted = phase === 'complete';
+
+  // Keep the match on this device after every change, so a reload carries on from here.
+  const [storedHere, setStoredHere] = useState(true);
+  useEffect(() => setStoredHere(saveMatch(saved)), [saved]);
+
+  // And in the referee's account, if they are signed in.
+  const onCreated = useCallback(
+    (cloud: NonNullable<SavedMatch['cloud']>) => setSaved((match) => match && { ...match, cloud }),
+    [setSaved],
+  );
+  const { matchId, isUserLoggedIn } = useMatchPersistence({ saved, state, onCreated });
+
+  // One clock drives the match, game and break timers.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (matchCompleted) return;
+    const interval = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [matchCompleted]);
+
+  const totalMatchDuration = secondsBetween(startedAt, state.endedAt ?? now);
+  const gameInProgress = phase === 'rally' || phase === 'choose-side' || phase === 'choose-start-side';
+  const currentGameDuration = gameInProgress
+    ? secondsBetween(state.gameStartedAt, now)
+    : (gameHistory.at(-1)?.duration ?? 0);
+  const breakTimeRemaining = Math.ceil(breakRemainingMs(breakTimer, now) / 1000);
+  const timerRunning = breakTimer.startedAt !== null && breakTimeRemaining > 0;
+
   // Toast notification for scoring feedback
   const [toast, setToast] = useState<{ message: string; type: 'score' | 'handout' } | null>(null);
-  
-  // Side selection after handout
-  const [awaitingSideSelection, setAwaitingSideSelection] = useState(false);
-  const [pendingServer, setPendingServer] = useState<string>('');
-  
-  // Game start side selection
-  const [awaitingGameStartSideSelection, setAwaitingGameStartSideSelection] = useState(false);
-  
-  // Break timer between games
-  const [showBreakTimer, setShowBreakTimer] = useState(false);
-  const [breakTimeRemaining, setBreakTimeRemaining] = useState(60); // 1 minute in seconds
-  const [timerRunning, setTimerRunning] = useState(false);
-  const [gameWinner, setGameWinner] = useState<string | null>(null);
-  
-  // Current game's points tracking for printing
-  const [currentGamePoints, setCurrentGamePoints] = useState<Array<{
-    scorer: string;
-    score: string;
-    isHandout: boolean;
-    servingSide: 'left' | 'right';
-    server: string;
-    isFault?: boolean;
-    faultType?: 'let' | 'stroke' | 'no-let';
-    faultAgainst?: string;
-    faultReason?: string;
-  }>>([]);
-  
+  const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(toastTimer.current), []);
+  const showToast = (message: string, type: 'score' | 'handout', ms = 3000) => {
+    clearTimeout(toastTimer.current);
+    setToast({ message, type });
+    toastTimer.current = setTimeout(() => setToast(null), ms);
+  };
+
   // Fault decision workflow
   const [showFaultModal, setShowFaultModal] = useState(false);
   const [faultStep, setFaultStep] = useState<'decision' | 'player'>('decision');
-  const [selectedFaultType, setSelectedFaultType] = useState<'let' | 'stroke' | 'no-let' | null>(null);
-  
-  // Match completion state
-  const [matchCompleted, setMatchCompleted] = useState(false);
-  const [matchWinner, setMatchWinner] = useState<string | null>(null);
-  
-  // Flag to prevent duplicate game processing
-  const [gameProcessed, setGameProcessed] = useState(false);
-  
-  // Game history tracking for transcripts with timing
-  const [gameHistory, setGameHistory] = useState<Array<{
-    gameNumber: number;
-    points: Array<{
-      scorer: string;
-      score: string;
-      isHandout: boolean;
-      servingSide: 'left' | 'right';
-      server: string;
-      isFault?: boolean;
-      faultType?: 'let' | 'stroke' | 'no-let';
-      faultAgainst?: string;
-      faultReason?: string;
-    }>;
-    winner: string;
-    finalScore: string;
-    duration: number; // Game duration in seconds
-    startTime: Date;
-    endTime: Date;
-  }>>([]);
-  
-  const requiredGames = gamesToWin(matchFormat);
-  // 10-10 rule chosen on the match format screen (read after mount: storage is browser-only).
-  const [tieBreak, setTieBreak] = useState<TieBreak>(DEFAULT_TIE_BREAK);
-  useEffect(() => setTieBreak(getTieBreak()), []);
+  const [selectedFaultType, setSelectedFaultType] = useState<'stroke' | 'no-let' | null>(null);
 
-  // Helper function to get total match duration
-  const getTotalMatchDuration = (): number => {
-    const now = new Date();
-    return Math.floor((now.getTime() - matchStartTime.getTime()) / 1000);
+  const record = (event: MatchEvent) =>
+    setSaved((match) => {
+      if (!match) return match;
+      const updated = addEvent(match.log, event);
+      if (updated === match.log) return match;
+      return {
+        ...match,
+        log: updated,
+        // A rally may end the game: the break always starts from a full minute.
+        breakTimer: event.type === 'rally' ? NEW_BREAK : match.breakTimer,
+        savedAt: event.at,
+      };
+    });
+
+  const lastEvent = describeLastEvent(log);
+  const handleUndo = () => {
+    if (!lastEvent) return;
+    setSaved((match) => match && { ...match, log: undo(match.log), savedAt: Date.now() });
+    setNow(Date.now());
+    showToast(`Undone: ${lastEvent}`, 'handout', 2000);
   };
 
-  // Firestore integration for match persistence
-  const { matchId, isUserLoggedIn } = useMatchPersistence({
-    player1,
-    player2,
-    matchFormat,
-    tieBreak,
-    gameHistory,
-    currentGameState: {
-      gameNumber,
-      player1Score,
-      player2Score,
-      player1Games,
-      player2Games,
-      currentServer,
-      lastServingSide,
-      currentGamePoints,
-    },
-    isComplete: matchCompleted,
-    matchWinner: matchWinner || undefined,
-    totalDuration: getTotalMatchDuration(),
-    matchStartTime,
-  });
-
-  // Timer countdown effect
-  useEffect(() => {
-    let interval: NodeJS.Timeout;
-    
-    if (timerRunning && breakTimeRemaining > 0) {
-      interval = setInterval(() => {
-        setBreakTimeRemaining(prev => {
-          if (prev <= 1) {
-            setTimerRunning(false);
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    }
-
-    return () => {
-      if (interval) clearInterval(interval);
-    };
-  }, [timerRunning, breakTimeRemaining]);
-
-  // Update current game duration every second
-  useEffect(() => {
-    // Don't update timer if match is complete
-    if (matchCompleted) return;
-
-    const interval = setInterval(() => {
-      const now = new Date();
-      const duration = Math.floor((now.getTime() - gameStartTime.getTime()) / 1000);
-      setCurrentGameDuration(duration);
-    }, 1000);
-
-    return () => clearInterval(interval);
-  }, [gameStartTime, matchCompleted]);
-
-  type PointRecord = (typeof currentGamePoints)[number];
-
-  const showToast = (message: string, type: 'score' | 'handout', ms: number) => {
-    setToast({ message, type });
-    setTimeout(() => setToast(null), ms);
+  const handlePlayerScore = (winner: string) => {
+    const event: MatchEvent = { type: 'rally', winner, at: Date.now() };
+    const handout = applyEvent(log.setup, state, event)?.phase === 'choose-side';
+    record(event);
+    showToast(handout ? `${winner} scores! Handout!` : `${winner} scores!`, handout ? 'handout' : 'score', 2000);
   };
 
-  /**
-   * One rally won by `winner` (a normal point, or a stroke or no-let decision). Updates the
-   * score, records the point, and either ends the game, hands the serve over
-   * (the new server then picks a side) or switches the server's side.
-   */
-  const awardRally = (winner: string, fault?: Pick<PointRecord, 'isFault' | 'faultType' | 'faultAgainst' | 'faultReason'>) => {
-    const outcome = playRally(
-      { player1, player2, server: currentServer, servingSide: lastServingSide, score1: player1Score, score2: player2Score },
-      winner,
-      tieBreak,
-    );
-    setPlayer1Score(outcome.score1);
-    setPlayer2Score(outcome.score2);
+  const handleSideSelection = (side: 'left' | 'right') => record({ type: 'side', side, at: Date.now() });
 
-    const point: PointRecord = {
-      scorer: winner,
-      score: `${outcome.score1}-${outcome.score2}`,
-      isHandout: outcome.handout,
-      servingSide: lastServingSide,
-      server: currentServer,
-      ...fault,
-    };
-    const updatedPoints = [...currentGamePoints, point];
-    setCurrentGamePoints(updatedPoints);
-
-    if (outcome.gameWon) {
-      // No side to choose: the winner of this game serves first in the next one.
-      processGameWin(outcome.score1, outcome.score2, updatedPoints);
-    } else if (outcome.handout) {
-      setPendingServer(winner);
-      setAwaitingSideSelection(true);
-    } else {
-      setLastServingSide(outcome.servingSide ?? lastServingSide);
-    }
-    return outcome;
-  };
-
-  const handlePlayerScore = (scoringPlayer: string) => {
-    const { handout } = awardRally(scoringPlayer);
-    showToast(handout ? `${scoringPlayer} scores! Handout!` : `${scoringPlayer} scores!`, handout ? 'handout' : 'score', 2000);
-  };
-
-  const handleSideSelection = (selectedSide: 'left' | 'right') => {
-    if (pendingServer) {
-      setCurrentServer(pendingServer);
-      setLastServingSide(selectedSide);
-      setAwaitingSideSelection(false);
-      setPendingServer('');
-    }
-  };
-
-  const processGameWin = (newPlayer1Score: number, newPlayer2Score: number, finalGamePoints: Array<{
-    scorer: string;
-    score: string;
-    isHandout: boolean;
-    servingSide: 'left' | 'right';
-    server: string;
-  }>) => {
-    // Prevent duplicate processing of the same game
-    if (gameProcessed) return;
-    setGameProcessed(true);
-    
-    const winner = newPlayer1Score > newPlayer2Score ? player1 : player2;
-    
-    // Save completed game to history with the final points array
-    const completedGame = {
-      gameNumber: gameNumber,
-      points: finalGamePoints,
-      winner: winner,
-      finalScore: `${newPlayer1Score}-${newPlayer2Score}`,
-      duration: currentGameDuration,
-      startTime: gameStartTime,
-      endTime: new Date()
-    };
-    setGameHistory(prev => [...prev, completedGame]);
-    setCurrentGamePoints([]); // Reset for next game
-    
-    // Calculate new game counts BEFORE setting state
-    const newPlayer1Games = winner === player1 ? player1Games + 1 : player1Games;
-    const newPlayer2Games = winner === player2 ? player2Games + 1 : player2Games;
-    
-    // Update games won using the calculated values
-    setPlayer1Games(newPlayer1Games);
-    setPlayer2Games(newPlayer2Games);
-    
-    // Check if match is won using the calculated values
-    const matchWon = newPlayer1Games >= requiredGames || newPlayer2Games >= requiredGames;
-
-    if (matchWon) {
-      // Show match completion screen
-      setMatchCompleted(true);
-      setMatchWinner(winner);
-    } else {
-      // Show break timer for next game
-      setGameWinner(winner);
-      setShowBreakTimer(true);
-      setBreakTimeRemaining(60); // Reset to 1 minute
-      setTimerRunning(false);
-    }
-  };
-
-  const handleStartBreak = () => {
-    setTimerRunning(true);
-  };
-
-  const handleStopBreak = () => {
-    setTimerRunning(false);
-  };
-
-  const handleSkipBreak = () => {
-    startNextGame();
+  const setBreakTimer = (change: typeof startBreak) => {
+    const at = Date.now();
+    setNow(at);
+    setSaved((match) => match && { ...match, breakTimer: change(match.breakTimer, at), savedAt: at });
   };
 
   const startNextGame = () => {
-    if (gameWinner) {
-      setGameProcessed(false); // Reset for next game
-      setGameNumber(prev => prev + 1);
-      
-      // Hide break timer and reset break state
-      setShowBreakTimer(false);
-      setBreakTimeRemaining(60);
-      setTimerRunning(false);
-      
-      // Reset scores for new game
-      setPlayer1Score(0);
-      setPlayer2Score(0);
-      
-      // Reset game timer for new game
-      setGameStartTime(new Date());
-      setCurrentGameDuration(0);
-      
-      // Update current server for next game (winner of previous game serves first)
-      setCurrentServer(gameWinner);
-      
-      // Show side selection for new game start
-      setAwaitingGameStartSideSelection(true);
-    }
-  };
-
-  const handleGameStartSideSelection = (selectedSide: 'left' | 'right') => {
-    setLastServingSide(selectedSide);
-    setAwaitingGameStartSideSelection(false);
-    setGameWinner(null);
+    const at = Date.now();
+    setNow(at);
+    record({ type: 'next-game', at });
   };
 
   const handleFoulCall = () => {
@@ -320,94 +180,28 @@ function GamePageContent() {
   };
 
   const handleFaultDecision = (faultType: 'let' | 'stroke' | 'no-let') => {
-    setSelectedFaultType(faultType);
     if (faultType === 'let') {
-      // Let: No need to select player, process immediately
-      processFaultDecision(faultType, null);
+      // Let: just logged, the point is replayed.
+      record({ type: 'let', at: Date.now() });
+      showToast('Let called - Point replayed', 'handout');
+      setShowFaultModal(false);
     } else {
       // Stroke: who gets the point. No Let: who asked for the let.
+      setSelectedFaultType(faultType);
       setFaultStep('player');
     }
   };
 
   const handleFaultPlayerSelection = (player: string) => {
-    if (selectedFaultType) {
-      // A refused let costs the player who asked for it the rally.
-      const rallyWinner = selectedFaultType === 'no-let' ? opponentOf(player, player1, player2) : player;
-      processFaultDecision(selectedFaultType, rallyWinner);
-    }
-  };
-
-  const processFaultDecision = (faultType: 'let' | 'stroke' | 'no-let', faultAgainst: string | null) => {
-    // Create fault record
-    const faultRecord = {
-      scorer: currentServer, // Default to current server, will update for stroke
-      score: `${player1Score}-${player2Score}`,
-      isHandout: false,
-      servingSide: lastServingSide,
-      server: currentServer,
-      isFault: true,
-      faultType,
-      faultAgainst: faultAgainst || undefined,
-      faultReason: `${faultType.toUpperCase()}${faultAgainst ? ` - point to ${faultAgainst}` : ''}`
-    };
-
-    // Handle scoring and game logic based on fault type
-    if (faultType === 'stroke' && faultAgainst) {
-      // STROKE: the player who was obstructed wins the rally. It counts like any
-      // other rally, so it can be a hand-out or end the game.
-      awardRally(faultAgainst, {
-        isFault: true,
-        faultType: 'stroke',
-        faultAgainst,
-        faultReason: `STROKE - point to ${faultAgainst}`,
-      });
-      setToast({ message: `Stroke to ${faultAgainst}!`, type: 'score' });
-    } else if (faultType === 'let') {
-      // LET: Just log the decision, replay the point (no score change)
-      setCurrentGamePoints(prev => [...prev, { ...faultRecord, faultReason: 'LET - point replayed' }]);
-      
-      // Show toast notification
-      setToast({
-        message: 'Let called - Point replayed',
-        type: 'handout'
-      });
-      
-    } else if (faultType === 'no-let' && faultAgainst) {
-      // NO LET: the player who asked loses the rally, so their opponent scores.
-      awardRally(faultAgainst, {
-        isFault: true,
-        faultType: 'no-let',
-        faultAgainst,
-        faultReason: `NO LET - point to ${faultAgainst}`,
-      });
-      setToast({ message: `No let. Point to ${faultAgainst}`, type: 'score' });
-    }
-
-    // Clear toast after 3 seconds
-    setTimeout(() => setToast(null), 3000);
-
-    // Close modal
+    if (!selectedFaultType) return;
+    // Either way it counts like any other rally, so it can be a hand-out or end the game.
+    const winner = selectedFaultType === 'no-let' ? noLetWinner(player, log.setup) : player;
+    record({ type: 'rally', winner, call: selectedFaultType, at: Date.now() });
+    showToast(selectedFaultType === 'stroke' ? `Stroke to ${winner}!` : `No let. Point to ${winner}`, 'score');
     setShowFaultModal(false);
-    setFaultStep('decision');
-    setSelectedFaultType(null);
   };
 
-  const printSpecificGameTranscript = (game: {
-    gameNumber: number;
-    points: Array<{
-      scorer: string;
-      score: string;
-      isHandout: boolean;
-      servingSide: 'left' | 'right';
-      server: string;
-    }>;
-    winner: string;
-    finalScore: string;
-    duration: number;
-    startTime: Date;
-    endTime: Date;
-  }) => {
+  const printSpecificGameTranscript = (game: GameRecord) => {
     const printWindow = window.open('', '_blank');
     if (!printWindow) return;
 
@@ -614,8 +408,8 @@ function GamePageContent() {
             <h3>Match Result</h3>
             <p><strong>Winner:</strong> ${escapeHtml(matchWinner ?? '')}</p>
             <p><strong>Final Score:</strong> ${escapeHtml(player1)} ${player1Games} - ${player2Games} ${escapeHtml(player2)}</p>
-            <p><strong>Match Duration:</strong> ${formatDuration(getTotalMatchDuration())}</p>
-            <p><strong>Match Start:</strong> ${matchStartTime.toLocaleTimeString()}</p>
+            <p><strong>Match Duration:</strong> ${formatDuration(totalMatchDuration)}</p>
+            <p><strong>Match Start:</strong> ${new Date(startedAt).toLocaleTimeString()}</p>
             <p><strong>Games Played:</strong> ${gameHistory.length}</p>
             <p><strong>Total Points:</strong> ${gameHistory.reduce((total, game) => total + game.points.length, 0)}</p>
             <div style="margin-top: 15px;">
@@ -746,7 +540,7 @@ function GamePageContent() {
               </div>
               <div>
                 <div className="text-sm text-gray-500 mb-1">Total Match</div>
-                <div className="text-lg font-bold text-green-600">{formatDuration(getTotalMatchDuration())}</div>
+                <div className="text-lg font-bold text-green-600">{formatDuration(totalMatchDuration)}</div>
               </div>
             </div>
             
@@ -761,7 +555,12 @@ function GamePageContent() {
             )}
             {!isUserLoggedIn && (
               <div className="text-center text-sm text-orange-600">
-                ⚠️ Guest mode - Match not being saved
+                {storedHere ? 'Guest mode - kept on this device only' : '⚠️ Guest mode - Match not being saved'}
+              </div>
+            )}
+            {!storedHere && (
+              <div className="text-center text-sm text-red-600 mt-1">
+                This browser is blocking storage, so don&apos;t reload the page during the match.
               </div>
             )}
           </div>
@@ -838,7 +637,7 @@ function GamePageContent() {
                 </p>
               </div>
             </div>
-          ) : showBreakTimer ? (
+          ) : phase === 'break' ? (
             /* Break Timer between Games */
             <div className="bg-white rounded-2xl shadow-lg p-8">
               <div className="text-center mb-6">
@@ -848,10 +647,10 @@ function GamePageContent() {
                     Game {gameNumber} Winner: {gameWinner}
                   </p>
                   <p className="text-lg text-gray-600">
-                    Final Score: {gameHistory.length > 0 ? gameHistory[gameHistory.length - 1]?.finalScore : `${player1Score}-${player2Score}`}
+                    Final Score: {gameHistory.at(-1)?.finalScore}
                   </p>
                   <p className="text-sm text-gray-500 mt-2">
-                    Total Points Played: {gameHistory.length > 0 ? gameHistory[gameHistory.length - 1]?.points.length : currentGamePoints.length}
+                    Total Points Played: {gameHistory.at(-1)?.points.length}
                   </p>
                 </div>
                 
@@ -901,7 +700,7 @@ function GamePageContent() {
                 {breakTimeRemaining > 0 ? (
                   <div className="grid grid-cols-2 gap-4">
                     <button
-                      onClick={timerRunning ? handleStopBreak : handleStartBreak}
+                      onClick={() => setBreakTimer(timerRunning ? stopBreak : startBreak)}
                       className={`
                         p-4 rounded-xl font-semibold text-lg transition-all duration-300 transform hover:scale-105 shadow-lg
                         ${timerRunning 
@@ -913,7 +712,7 @@ function GamePageContent() {
                       {timerRunning ? '⏹️ Stop Timer' : '▶️ Start Timer'}
                     </button>
                     <button
-                      onClick={handleSkipBreak}
+                      onClick={startNextGame}
                       className="p-4 bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold text-lg transition-all duration-300 transform hover:scale-105 shadow-lg"
                     >
                       ⏭️ Skip Break
@@ -935,7 +734,7 @@ function GamePageContent() {
                 </p>
               </div>
             </div>
-          ) : awaitingGameStartSideSelection ? (
+          ) : phase === 'choose-start-side' ? (
             /* Side Selection for New Game Start */
             <div className="bg-white rounded-2xl shadow-lg p-8">
               <div className="text-center mb-6">
@@ -950,13 +749,13 @@ function GamePageContent() {
               
               <div className="grid grid-cols-2 gap-4">
                 <button
-                  onClick={() => handleGameStartSideSelection('left')}
+                  onClick={() => handleSideSelection('left')}
                   className="p-6 bg-green-500 hover:bg-green-600 text-white rounded-xl font-semibold text-xl transition-all duration-300 transform hover:scale-105 shadow-lg"
                 >
                   Left Side
                 </button>
                 <button
-                  onClick={() => handleGameStartSideSelection('right')}
+                  onClick={() => handleSideSelection('right')}
                   className="p-6 bg-green-500 hover:bg-green-600 text-white rounded-xl font-semibold text-xl transition-all duration-300 transform hover:scale-105 shadow-lg"
                 >
                   Right Side
@@ -969,13 +768,13 @@ function GamePageContent() {
                 </p>
               </div>
             </div>
-          ) : awaitingSideSelection ? (
+          ) : phase === 'choose-side' ? (
             /* Side Selection after Handout */
             <div className="bg-white rounded-2xl shadow-lg p-8">
               <div className="text-center mb-6">
                 <h3 className="text-xl font-semibold text-gray-900 mb-2">Choose Serving Side</h3>
                 <p className="text-lg text-gray-600">
-                  {pendingServer} can serve from which side?
+                  {state.nextServer} can serve from which side?
                 </p>
               </div>
               
@@ -1028,6 +827,15 @@ function GamePageContent() {
             </>
           )}
         </div>
+
+        {/* Undo */}
+        <button
+          onClick={handleUndo}
+          disabled={!lastEvent}
+          className="w-full p-4 mb-6 bg-white border-2 border-gray-300 text-gray-700 rounded-xl font-semibold transition-colors hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed break-words"
+        >
+          ↩️ Undo{lastEvent && <span className="font-normal text-gray-500"> {lastEvent}</span>}
+        </button>
 
         {/* Game Rules Info */}
         <div className="text-center text-sm text-gray-500">
